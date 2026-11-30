@@ -8,7 +8,68 @@
  */
 
 import { executeEngineeringQuery } from '../engine/viraEngineeringTools.js';
+import { DESIGN_REGISTRY, DesignRegistryItem } from '../data/designRegistry.js';
 import { CADPart } from '../types/cad.js';
+
+/**
+ * Searches the CADVANTA Design Registry by free-text query and optional category.
+ * Ranks matches by relevance: exact ID match first, then name/short name, tags,
+ * part type, and finally category/standard/description keyword matches.
+ */
+export function searchDesignRegistry(
+  query: string,
+  category?: string
+): DesignRegistryItem[] {
+  const q = (query || '').trim().toLowerCase();
+  const cat = (category || '').trim().toLowerCase();
+
+  if (!q && !cat) return [];
+
+  const matchesCategory = (design: DesignRegistryItem): boolean => {
+    if (!cat) return true;
+    const catName = design.category.toLowerCase();
+    const partType = design.partType.toLowerCase();
+    const tags = design.tags.map((t) => t.toLowerCase());
+    return (
+      catName.includes(cat) ||
+      cat.includes(catName) ||
+      partType.includes(cat) ||
+      cat.includes(partType) ||
+      tags.some((t) => t.includes(cat) || cat.includes(t))
+    );
+  };
+
+  const scoreDesign = (design: DesignRegistryItem): number => {
+    if (!q) return 1;
+    const id = design.id.toLowerCase();
+    const name = design.name.toLowerCase();
+    const shortName = design.shortName.toLowerCase();
+    const partType = design.partType.toLowerCase();
+    const catName = design.category.toLowerCase();
+    const standard = design.standard.toLowerCase();
+    const description = design.description.toLowerCase();
+    const tags = design.tags.map((t) => t.toLowerCase());
+
+    let score = 0;
+    if (id === q) score += 100;
+    else if (id.includes(q) || q.includes(id)) score += 80;
+    if (name === q) score += 60;
+    else if (name.includes(q) || shortName.includes(q)) score += 40;
+    if (tags.some((t) => t === q || t.includes(q) || q.includes(t))) score += 30;
+    if (partType === q || partType.includes(q)) score += 25;
+    if (catName.includes(q)) score += 15;
+    if (standard.includes(q)) score += 10;
+    if (description.includes(q)) score += 5;
+    return score;
+  };
+
+  return DESIGN_REGISTRY.filter(matchesCategory)
+    .map((design) => ({ design, score: scoreDesign(design) }))
+    .filter((entry) => entry.score > 0)
+    .sort((a, b) => b.score - a.score || a.design.name.localeCompare(b.design.name))
+    .slice(0, 5)
+    .map((entry) => entry.design);
+}
 
 export interface ControlledToolDefinition {
   name: string;
@@ -322,15 +383,55 @@ export function executeControlledTool(
 
     case 'retrieve_design': {
       const q = String(args.query || '').trim();
+      const category = args.category ? String(args.category).trim() : undefined;
+      const matches = searchDesignRegistry(q, category);
+
+      if (matches.length === 0) {
+        return {
+          toolCalled: 'retrieve_design',
+          input: args,
+          result: {
+            searched: q,
+            category: category || null,
+            found: false,
+            count: 0,
+            source: 'cadvanta_design_registry',
+            results: [],
+          },
+          userSummary: `Searched the CADVANTA Design Library for **"${q}"**${category ? ` in category **${category}**` : ''} and found no matching components. Try a broader term (e.g. "shaft", "gear", "flange", "bracket") or omit the category filter.`,
+        };
+      }
+
+      const results = matches.map((m) => ({
+        id: m.id,
+        name: m.name,
+        shortName: m.shortName,
+        category: m.category,
+        partType: m.partType,
+        access: m.access,
+        standard: m.standard,
+        difficulty: m.difficulty,
+      }));
+
+      const lines = matches
+        .map(
+          (m) =>
+            `- **${m.name}** (${m.id}) — ${m.category} | ${m.partType} | ${m.standard} | ${m.access}`
+        )
+        .join('\n');
+
       return {
         toolCalled: 'retrieve_design',
         input: args,
         result: {
           searched: q,
-          found: false,
-          source: 'cadvanta_project_library',
+          category: category || null,
+          found: true,
+          count: matches.length,
+          source: 'cadvanta_design_registry',
+          results,
         },
-        userSummary: `Searched Cadvanta design database for **"${q}"**. *(Per Core Rule 2, VIRA strictly accesses authentic saved projects and will never fabricate replacement designs.)*`,
+        userSummary: `Found **${matches.length}** matching design${matches.length === 1 ? '' : 's'} in the CADVANTA Design Library for **"${q}"**:\n${lines}`,
       };
     }
 
